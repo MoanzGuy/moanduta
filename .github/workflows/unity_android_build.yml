@@ -1,0 +1,212 @@
+
+name: SC Unity Android Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: Build Job ID
+        required: true
+        type: string
+      userId:
+        description: Telegram User ID
+        required: false
+        default: "0"
+        type: string
+      payload:
+        description: Build payload JSON
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: unity-build-${{ inputs.jobId }}
+  cancel-in-progress: false
+
+jobs:
+  unity-build:
+    name: Unity Android APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Validate build payload
+        id: payload
+        shell: bash
+        env:
+          PAYLOAD: ${{ inputs.payload }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os
+          p = json.loads(os.environ["PAYLOAD"])
+          if p.get("kind") != "unity":
+              raise SystemExit("Invalid build kind")
+          url = p.get("url", "")
+          if not url.startswith("https://"):
+              raise SystemExit("Invalid source URL")
+          mode = p.get("buildType", "release")
+          if mode not in ("debug", "release"):
+              mode = "release"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("url=" + url + "\n")
+              f.write("mode=" + mode + "\n")
+          PY
+
+      - name: Download Unity project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p source
+          curl -fL --retry 4 \
+            --connect-timeout 30 \
+            --max-time 600 \
+            "${{ steps.payload.outputs.url }}" \
+            -o source/project.zip
+          unzip -t source/project.zip
+          mkdir source/project
+          unzip -q source/project.zip -d source/project
+
+      - name: Locate Unity project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION_FILE=$(find source/project \
+            -type f \
+            -path '*/ProjectSettings/ProjectVersion.txt' \
+            -print -quit)
+
+          if [ -z "$VERSION_FILE" ]; then
+            echo "Unity ProjectVersion.txt not found"
+            exit 1
+          fi
+
+          ROOT="$(dirname "$(dirname "$VERSION_FILE")")"
+          VERSION=$(grep 'm_EditorVersion:' "$VERSION_FILE" | awk '{print $2}')
+
+          test -d "$ROOT/Assets"
+          test -d "$ROOT/ProjectSettings"
+
+          echo "path=$ROOT" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Create Android build method
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ steps.project.outputs.path }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$PROJECT_PATH/Assets/Editor"
+
+          cat > "$PROJECT_PATH/Assets/Editor/SCBuildAutomation.cs" <<'CS'
+          using System;
+          using System.Linq;
+          using UnityEditor;
+          using UnityEditor.Build.Reporting;
+
+          public static class SCBuildAutomation
+          {
+              public static void BuildAndroid()
+              {
+                  var scenes = EditorBuildSettings.scenes
+                      .Where(s => s.enabled)
+                      .Select(s => s.path)
+                      .ToArray();
+
+                  if (scenes.Length == 0)
+                      throw new Exception("No enabled scenes found.");
+
+                  EditorUserBuildSettings.SwitchActiveBuildTarget(
+                      BuildTargetGroup.Android,
+                      BuildTarget.Android
+                  );
+
+                  EditorUserBuildSettings.buildAppBundle = false;
+
+                  var debug = string.Equals(
+                      Environment.GetEnvironmentVariable("SC_BUILD_TYPE"),
+                      "debug",
+                      StringComparison.OrdinalIgnoreCase
+                  );
+
+                  var options = debug
+                      ? BuildOptions.Development | BuildOptions.AllowDebugging
+                      : BuildOptions.None;
+
+                  System.IO.Directory.CreateDirectory("SCBuildOutput");
+
+                  var report = BuildPipeline.BuildPlayer(
+                      new BuildPlayerOptions
+                      {
+                          scenes = scenes,
+                          locationPathName = "SCBuildOutput/app.apk",
+                          target = BuildTarget.Android,
+                          options = options
+                      }
+                  );
+
+                  if (report.summary.result != BuildResult.Succeeded)
+                      throw new Exception(
+                          "Unity build failed: " + report.summary.result
+                      );
+              }
+          }
+          CS
+
+      - name: Cache Unity Library
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.project.outputs.path }}/Library
+          key: unity-${{ runner.os }}-${{ steps.project.outputs.version }}-${{ hashFiles('**/Packages/manifest.json') }}
+          restore-keys: |
+            unity-${{ runner.os }}-${{ steps.project.outputs.version }}-
+
+      - name: Build Android APK
+        uses: game-ci/unity-builder@v4
+        env:
+          UNITY_LICENSE: ${{ secrets.UNITY_LICENSE }}
+          UNITY_EMAIL: ${{ secrets.UNITY_EMAIL }}
+          UNITY_PASSWORD: ${{ secrets.UNITY_PASSWORD }}
+          SC_BUILD_TYPE: ${{ steps.payload.outputs.mode }}
+        with:
+          projectPath: ${{ steps.project.outputs.path }}
+          unityVersion: ${{ steps.project.outputs.version }}
+          targetPlatform: Android
+          buildMethod: SCBuildAutomation.BuildAndroid
+          buildsPath: build
+          versioning: None
+          allowDirtyBuild: true
+
+      - name: Verify APK
+        shell: bash
+        env:
+          PROJECT_PATH: ${{ steps.project.outputs.path }}
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          APK="$PROJECT_PATH/SCBuildOutput/app.apk"
+
+          if [ ! -s "$APK" ]; then
+            echo "APK output missing"
+            exit 1
+          fi
+
+          if [ "$(stat -c%s "$APK")" -lt 100000 ]; then
+            echo "APK file is unexpectedly small"
+            exit 1
+          fi
+
+          cp "$APK" output/app.apk
+          sha256sum output/app.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ inputs.jobId }}
+          path: output/app.apk
+          if-no-files-found: error
+          retention-days: 3
