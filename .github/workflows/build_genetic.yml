@@ -528,9 +528,8 @@ jobs:
           PY
             fi
 
-            # Genetic first-pass: turn OFF minify/shrink so compile errors surface cleanly
-            # and R8 does not fail the build before APK is produced.
-            echo "Disabling minify/shrink for reliable genetic build"
+            # Genetic first-pass: turn OFF minify/shrink + fix AGP 8 aaptOptions
+            echo "Disabling minify/shrink + fixing aaptOptions for AGP 8.x"
             python3 - <<'PY'
           import pathlib, re
           p = pathlib.Path("app/build.gradle.kts") if pathlib.Path("app/build.gradle.kts").exists() else pathlib.Path("app/build.gradle")
@@ -539,9 +538,29 @@ jobs:
           t = re.sub(r'isShrinkResources\s*=\s*true', 'isShrinkResources = false', t)
           t = re.sub(r'minifyEnabled\s+true', 'minifyEnabled false', t)
           t = re.sub(r'shrinkResources\s+true', 'shrinkResources false', t)
+          # AGP 8+ removed aaptOptions — must be androidResources { noCompress += "bin" }
+          if "aaptOptions" in t:
+              t = re.sub(
+                  r'aaptOptions\s*\{[^}]*noCompress\([^)]*\)[^}]*\}',
+                  'androidResources {\n        noCompress += "bin"\n    }',
+                  t,
+                  flags=re.S
+              )
+              # fallback simple replace if block different
+              t = t.replace("aaptOptions", "androidResources")
+              t = re.sub(r'noCompress\(\s*"bin"\s*\)', 'noCompress += "bin"', t)
+              t = re.sub(r"noCompress\(\s*'bin'\s*\)", 'noCompress += "bin"', t)
+              print("aaptOptions -> androidResources")
           p.write_text(t)
           print("minify/shrink disabled")
           PY
+
+            # Ensure missing color exists (some themes/refs)
+            if [ -f app/src/main/res/values/colors.xml ]; then
+              if ! grep -q 'name="transparent"' app/src/main/res/values/colors.xml; then
+                sed -i 's|</resources>|<color name="transparent">#00000000</color>\n</resources>|' app/src/main/res/values/colors.xml || true
+              fi
+            fi
           fi
 
           if [ -f gradle.properties ]; then
@@ -622,20 +641,39 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p output
+          # always keep gradle log for download
+          if [ -f /tmp/gradle-build.log ]; then
+            cp /tmp/gradle-build.log output/gradle-build.log || true
+            echo "==== PREVIEW e: lines ===="
+            grep -E 'e: |Unresolved|error:|FAILED' output/gradle-build.log | head -50 || true
+          fi
           APK="$(find "$ANDROID_PROJECT" -type f -path '*/build/outputs/apk/*' -name '*.apk' -size +10k | head -1 || true)"
           if [ -z "${APK:-}" ]; then
-            APK="$(find "$ANDROID_PROJECT" -type f -name '*.apk' -size +10k | head -1 || true)"
+            APK="$(find "$ANDROID_PROJECT" -type f -name '*.apk' -size +10k ! -path '*/CLIENT3.apk' | head -1 || true)"
           fi
           if [ -z "${APK:-}" ]; then
             echo "::error::APK Android tidak ditemukan."
             find "$ANDROID_PROJECT" -name '*.apk' -print || true
             find "$ANDROID_PROJECT" -type d -name outputs | head -20 || true
             find "$ANDROID_PROJECT" -type d -name build | head -20 || true
+            # still upload log
             exit 1
           fi
           cp "$APK" output/app.apk
           echo "APK: $APK ($(du -h output/app.apk | cut -f1))"
           ls -la output/
+
+      - name: Upload build log (always)
+        if: always() && steps.detect.outputs.type == 'android'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-log-${{ inputs.jobId }}
+          path: |
+            output/gradle-build.log
+            /tmp/gradle-build.log
+            /tmp/gradle-debug.log
+          if-no-files-found: ignore
+          retention-days: 2
 
       - name: Fail if unknown project
         if: steps.detect.outputs.type == 'unknown'
