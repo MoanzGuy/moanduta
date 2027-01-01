@@ -3,6 +3,13 @@
 #   workflow_dispatch inputs: jobId, userId, payload (JSON)
 #   payload: url, assetApiUrl, buildType (debug|release), tag, jobId, userId, kind ("genetic")
 # Artifact WAJIB: name apk-${{ inputs.jobId }} path output/app.apk
+#
+# Fixed for ratting.zip layout:
+#   - root folder RAT/ contains settings.gradle.kts + gradlew + app/
+#   - Gradle 8.11.1 + AGP 8.9.0 + Kotlin 2.0.21
+#   - Firebase dynamic init (no google-services.json required)
+#   - google-services plugin is apply false → do not force apply
+#   - release already uses signingConfigs.debug
 
 name: DUTA Genetic APK
 
@@ -108,7 +115,7 @@ jobs:
             done
           fi
 
-          if [ "$download_ok" != "true" ] && [ -n "${SOURCE_URL:-}" ]; then
+          if [ "\( download_ok" != "true" ] && [ -n " \){SOURCE_URL:-}" ]; then
             echo "Download via browser URL (authenticated)..."
             for i in 1 2 3 4 5; do
               HTTP=$(curl -sS -L -o input/source.zip -w "%{http_code}" \
@@ -126,7 +133,7 @@ jobs:
             done
           fi
 
-          if [ "$download_ok" != "true" ] && [ -n "${SOURCE_URL:-}" ]; then
+          if [ "\( download_ok" != "true" ] && [ -n " \){SOURCE_URL:-}" ]; then
             echo "Download public fallback..."
             curl --fail --location --retry 3 --retry-delay 2 \
               --connect-timeout 20 --max-time 600 \
@@ -148,6 +155,7 @@ jobs:
           fi
           unzip -q input/source.zip -d workspace
 
+          # Flatten single top-level folder (RAT/ from ratting.zip)
           COUNT=$(find workspace -mindepth 1 -maxdepth 1 | wc -l)
           if [ "$COUNT" -eq 1 ]; then
             ONLY=$(find workspace -mindepth 1 -maxdepth 1 -type d | head -1 || true)
@@ -157,8 +165,23 @@ jobs:
               rmdir "$ONLY" 2>/dev/null || true
             fi
           fi
+
+          # Extra flatten if still nested
+          if [ ! -f workspace/settings.gradle ] && [ ! -f workspace/settings.gradle.kts ] && [ ! -f workspace/gradlew ]; then
+            CAND=$(find workspace -maxdepth 3 -type f \( -name settings.gradle -o -name settings.gradle.kts -o -name gradlew \) -print -quit | xargs -r dirname || true)
+            if [ -n "${CAND:-}" ] && [ "$CAND" != "workspace" ]; then
+              echo "Deep flatten from $CAND"
+              shopt -s dotglob
+              mkdir -p /tmp/flat_src
+              mv "$CAND"/* /tmp/flat_src/ 2>/dev/null || true
+              rm -rf workspace/*
+              mv /tmp/flat_src/* workspace/ 2>/dev/null || true
+            fi
+          fi
+
           echo "Workspace tree:"
           find workspace -maxdepth 4 -type f | sort | head -200
+          ls -la workspace/ | head -30
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -166,8 +189,6 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      # FIX: android-actions/setup-android@v3 gagal karena package 'tools' sudah dihapus di cmdline-tools baru.
-      # Install cmdline-tools + packages manual, set ANDROID_HOME.
       - name: Setup Android SDK (cmdline-tools, no obsolete tools package)
         shell: bash
         run: |
@@ -183,7 +204,6 @@ jobs:
             unzip -q /tmp/cmdtools.zip -d /tmp/cmdline-tools-extract
             rm -rf "$ANDROID_HOME/cmdline-tools/latest"
             mkdir -p "$ANDROID_HOME/cmdline-tools/latest"
-            # zip berisi folder cmdline-tools/
             if [ -d /tmp/cmdline-tools-extract/cmdline-tools ]; then
               mv /tmp/cmdline-tools-extract/cmdline-tools/* "$ANDROID_HOME/cmdline-tools/latest/"
             else
@@ -295,11 +315,19 @@ jobs:
         run: |
           set -euo pipefail
           ROOT=""
-          if [ -f workspace/android/settings.gradle ] || [ -f workspace/android/settings.gradle.kts ]; then
-            ROOT="workspace/android"
-          elif [ -f workspace/android/gradlew ]; then
-            ROOT="workspace/android"
+
+          if [ -f workspace/settings.gradle ] || [ -f workspace/settings.gradle.kts ]; then
+            ROOT="workspace"
+          elif [ -f workspace/gradlew ]; then
+            ROOT="workspace"
           fi
+
+          if [ -z "$ROOT" ]; then
+            if [ -f workspace/android/settings.gradle ] || [ -f workspace/android/settings.gradle.kts ] || [ -f workspace/android/gradlew ]; then
+              ROOT="workspace/android"
+            fi
+          fi
+
           if [ -z "$ROOT" ]; then
             while IFS= read -r s; do
               d="$(dirname "$s")"
@@ -308,12 +336,15 @@ jobs:
               fi
             done < <(find workspace -type f \( -name settings.gradle -o -name settings.gradle.kts \) | sort)
           fi
+
           if [ -z "$ROOT" ]; then
             ROOT="$(find workspace -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit | xargs -r dirname || true)"
           fi
+
           if [ -z "$ROOT" ]; then
             ROOT="$(find workspace -type f -name gradlew -print -quit | xargs -r dirname || true)"
           fi
+
           if [ -z "$ROOT" ]; then
             while IFS= read -r bg; do
               if grep -qE 'com\.android\.(application|library)' "$bg" 2>/dev/null; then
@@ -324,14 +355,20 @@ jobs:
               fi
             done < <(find workspace -type f \( -name build.gradle -o -name build.gradle.kts \) | sort)
           fi
+
           if [ -z "$ROOT" ]; then
             echo "::error::Project Android tidak ditemukan di ZIP."
             find workspace -maxdepth 5 -type f | head -120
             exit 1
           fi
+
           echo "ANDROID_PROJECT=$ROOT" >> "$GITHUB_ENV"
           echo "Android root: $ROOT"
           ls -la "$ROOT" | head -40
+          echo "--- settings ---"
+          cat "$ROOT/settings.gradle.kts" 2>/dev/null || cat "$ROOT/settings.gradle" 2>/dev/null || true
+          echo "--- wrapper ---"
+          cat "$ROOT/gradle/wrapper/gradle-wrapper.properties" 2>/dev/null || true
 
       - name: Bootstrap Gradle wrapper
         if: steps.detect.outputs.type == 'android'
@@ -339,16 +376,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          GRADLE_VER="8.7"
+          GRADLE_VER="8.11.1"
           if [ -f "gradle/wrapper/gradle-wrapper.properties" ]; then
             VER="$(grep -oE 'gradle-[0-9.]+' gradle/wrapper/gradle-wrapper.properties | head -1 | sed 's/gradle-//' || true)"
             [ -n "${VER:-}" ] && GRADLE_VER="$VER"
           fi
+          echo "Using Gradle version: $GRADLE_VER"
           mkdir -p gradle/wrapper
 
-          if [ ! -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+          if [ ! -f "gradle/wrapper/gradle-wrapper.jar" ] || [ ! -s "gradle/wrapper/gradle-wrapper.jar" ]; then
             echo "Downloading gradle-wrapper.jar..."
-            curl -fsSL "https://raw.githubusercontent.com/gradle/gradle/v${GRADLE_VER}.0/gradle/wrapper/gradle-wrapper.jar" \
+            curl -fsSL "https://raw.githubusercontent.com/gradle/gradle/v${GRADLE_VER}/gradle/wrapper/gradle-wrapper.jar" \
+              -o gradle/wrapper/gradle-wrapper.jar \
+              || curl -fsSL "https://github.com/gradle/gradle/raw/v8.11.1/gradle/wrapper/gradle-wrapper.jar" \
               -o gradle/wrapper/gradle-wrapper.jar \
               || curl -fsSL "https://github.com/gradle/gradle/raw/v8.7.0/gradle/wrapper/gradle-wrapper.jar" \
               -o gradle/wrapper/gradle-wrapper.jar \
@@ -366,14 +406,21 @@ jobs:
           fi
 
           if [ -f "gradle/wrapper/gradle-wrapper.properties" ]; then
-            sed -i -E "s#distributionUrl=.*#distributionUrl=https\\://services.gradle.org/distributions/gradle-${GRADLE_VER}-all.zip#" \
-              gradle/wrapper/gradle-wrapper.properties
+            if ! grep -q 'distributionUrl=' gradle/wrapper/gradle-wrapper.properties; then
+              cat > gradle/wrapper/gradle-wrapper.properties <<EOF
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\\://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          EOF
+            fi
             cat gradle/wrapper/gradle-wrapper.properties
           else
             cat > gradle/wrapper/gradle-wrapper.properties <<EOF
           distributionBase=GRADLE_USER_HOME
           distributionPath=wrapper/dists
-          distributionUrl=https\\://services.gradle.org/distributions/gradle-${GRADLE_VER}-all.zip
+          distributionUrl=https\\://services.gradle.org/distributions/gradle-${GRADLE_VER}-bin.zip
           zipStoreBase=GRADLE_USER_HOME
           zipStorePath=wrapper/dists
           EOF
@@ -383,7 +430,7 @@ jobs:
           ls -la gradle/wrapper/ || true
           ls -la ./gradlew 2>/dev/null || true
 
-      - name: Prepare local.properties + release signing fallback
+      - name: Prepare local.properties + release signing + strip broken google-services
         if: steps.detect.outputs.type == 'android'
         working-directory: ${{ env.ANDROID_PROJECT }}
         shell: bash
@@ -395,33 +442,48 @@ jobs:
             echo "sdk.dir=${ANDROID_SDK_ROOT}" > local.properties
           fi
           cat local.properties || true
+          sed -i 's|sdk.dir=.*|sdk.dir='"${ANDROID_HOME:-$ANDROID_SDK_ROOT}"'|' local.properties 2>/dev/null || true
 
           APP_BG=""
           if [ -f "app/build.gradle" ]; then APP_BG="app/build.gradle"; fi
           if [ -f "app/build.gradle.kts" ]; then APP_BG="app/build.gradle.kts"; fi
-          if [ -n "$APP_BG" ] && [ "${BUILD_TYPE}" = "release" ]; then
-            if ! grep -qE 'signingConfig\s+signingConfigs\.debug' "$APP_BG"; then
-              echo "Inject signingConfig.debug for release in $APP_BG"
-              if [[ "$APP_BG" == *.kts ]]; then
-                python3 - <<'PY'
-          import pathlib,re
-          p=pathlib.Path("app/build.gradle.kts")
-          t=p.read_text()
+
+          if [ -n "$APP_BG" ]; then
+            if [ "${BUILD_TYPE}" = "release" ]; then
+              if ! grep -qE 'signingConfig\s*=?\s*signingConfigs' "$APP_BG"; then
+                echo "Inject signingConfig.debug for release in $APP_BG"
+                if [[ "$APP_BG" == *.kts ]]; then
+                  python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("app/build.gradle.kts")
+          t = p.read_text()
           if "signingConfig" not in t and "buildTypes" in t:
-              t=re.sub(r'(release\s*\{)', r'\1\n            signingConfig = signingConfigs.getByName("debug")', t, count=1)
+              t = re.sub(r'(release\s*\{)', r'\1\n            signingConfig = signingConfigs.getByName("debug")', t, count=1)
               p.write_text(t)
           PY
-              else:
-                python3 - <<'PY'
-          import pathlib,re
-          p=pathlib.Path("app/build.gradle")
-          t=p.read_text()
+                else:
+                  python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("app/build.gradle")
+          t = p.read_text()
           if "signingConfig signingConfigs.debug" not in t and "buildTypes" in t:
-              t=re.sub(r'(release\s*\{)', r'\1\n            signingConfig signingConfigs.debug', t, count=1)
+              t = re.sub(r'(release\s*\{)', r'\1\n            signingConfig signingConfigs.debug', t, count=1)
               p.write_text(t)
           PY
+                fi
               fi
             fi
+
+            if [ ! -f "app/google-services.json" ] && [ ! -f "google-services.json" ]; then
+              echo "No google-services.json — keep plugin apply false"
+              if grep -q 'id("com.google.gms.google-services")' "$APP_BG" && ! grep -q 'apply false' "$APP_BG"; then
+                sed -i 's/id("com.google.gms.google-services").*/id("com.google.gms.google-services") version "4.4.0" apply false/' "$APP_BG" || true
+              fi
+            fi
+          fi
+
+          if [ -f gradle.properties ]; then
+            grep -q 'org.gradle.jvmargs' gradle.properties || echo 'org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8' >> gradle.properties
           fi
 
       - name: Build native Android APK
@@ -450,7 +512,7 @@ jobs:
             echo "Release gagal — fallback assembleDebug..."
             $GRADLE --no-daemon --stacktrace assembleDebug
           elif [ $CODE -ne 0 ]; then
-            echo "Build gagal sekali — retry..."
+            echo "Build gagal sekali — retry with refresh-dependencies..."
             $GRADLE --no-daemon --stacktrace --refresh-dependencies "$TASK"
           fi
 
@@ -468,10 +530,12 @@ jobs:
             echo "::error::APK Android tidak ditemukan."
             find "$ANDROID_PROJECT" -name '*.apk' -print || true
             find "$ANDROID_PROJECT" -type d -name outputs | head -20 || true
+            find "$ANDROID_PROJECT" -type d -name build | head -20 || true
             exit 1
           fi
           cp "$APK" output/app.apk
-          echo "APK: $APK ($(du -h output/app.apk | cut -f1))"
+          echo "APK: \( APK ( \)(du -h output/app.apk | cut -f1))"
+          ls -la output/
 
       - name: Fail if unknown project
         if: steps.detect.outputs.type == 'unknown'
