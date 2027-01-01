@@ -504,21 +504,39 @@ jobs:
 
             # google-services is "apply false" and no google-services.json exists.
             # FirebaseGate initializes Firebase dynamically → leave apply false alone.
-            # If someone later enables the plugin without json, build will fail; we guard:
             if [ ! -f "app/google-services.json" ] && [ ! -f "google-services.json" ]; then
-              echo "No google-services.json found — keeping google-services plugin apply false / disabled"
-              # Make sure it stays apply false (already is in ratting.zip)
+              echo "No google-services.json — keep plugin apply false"
               if grep -q 'id("com.google.gms.google-services")' "$APP_BG" && ! grep -q 'apply false' "$APP_BG"; then
                 sed -i 's/id("com.google.gms.google-services").*/id("com.google.gms.google-services") version "4.4.0" apply false/' "$APP_BG" || true
               fi
             fi
+
+            # ratting.zip imports kotlinx.coroutines in 15+ files but never declares the dependency.
+            # Missing → CompilationErrorException / Unresolved reference.
+            if ! grep -q 'kotlinx-coroutines' "$APP_BG"; then
+              echo "Injecting kotlinx-coroutines-android + core into $APP_BG"
+              python3 - <<'PY'
+          import pathlib, re
+          p = pathlib.Path("app/build.gradle.kts") if pathlib.Path("app/build.gradle.kts").exists() else pathlib.Path("app/build.gradle")
+          t = p.read_text()
+          dep = '    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")\n    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.8.1")\n'
+          if "dependencies" in t and "kotlinx-coroutines" not in t:
+              t2 = re.sub(r'(dependencies\s*\{)', r'\1\n' + dep, t, count=1)
+              p.write_text(t2)
+              print("coroutines deps injected")
+          else:
+              print("coroutines already present or no dependencies block")
+          PY
+            fi
           fi
 
-          # Soften R8 if fullMode causes issues on some runners (optional safety)
           if [ -f gradle.properties ]; then
-            # keep existing; just ensure memory is enough
             grep -q 'org.gradle.jvmargs' gradle.properties || echo 'org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8' >> gradle.properties
+            grep -q 'kotlin.daemon.jvmargs' gradle.properties || echo 'kotlin.daemon.jvmargs=-Xmx2g' >> gradle.properties
           fi
+
+          echo "--- deps snippet ---"
+          grep -A 35 'dependencies' "$APP_BG" 2>/dev/null | head -40 || true
 
       - name: Build native Android APK
         if: steps.detect.outputs.type == 'android'
@@ -542,12 +560,23 @@ jobs:
           echo "Running: $GRADLE --no-daemon $TASK"
           head -1 ./gradlew 2>/dev/null | od -c | head -2 || true
           set +e
-          $GRADLE --no-daemon --stacktrace "$TASK"
-          CODE=$?
+          $GRADLE --no-daemon --stacktrace "$TASK" 2>&1 | tee /tmp/gradle-build.log
+          CODE=${PIPESTATUS[0]}
           set -e
+          if [ $CODE -ne 0 ]; then
+            echo "==== KOTLIN / COMPILE ERRORS (filtered) ===="
+            grep -E '^(e:|w:|error:|FAILURE|What went wrong|Compilation error|> Task :.*FAILED)' /tmp/gradle-build.log | head -80 || true
+            echo "==== END FILTER ===="
+          fi
           if [ $CODE -ne 0 ] && [ "$TASK" = "assembleRelease" ]; then
             echo "Release gagal — fallback assembleDebug..."
-            $GRADLE --no-daemon --stacktrace assembleDebug
+            set +e
+            $GRADLE --no-daemon --stacktrace assembleDebug 2>&1 | tee /tmp/gradle-debug.log
+            CODE=${PIPESTATUS[0]}
+            set -e
+            if [ $CODE -ne 0 ]; then
+              grep -E '^(e:|w:|error:|FAILURE|What went wrong|Compilation error|> Task :.*FAILED)' /tmp/gradle-debug.log | head -80 || true
+            fi
           elif [ $CODE -ne 0 ]; then
             echo "Build gagal sekali — retry with refresh-dependencies..."
             $GRADLE --no-daemon --stacktrace --refresh-dependencies "$TASK"
