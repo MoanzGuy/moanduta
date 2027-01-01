@@ -115,7 +115,7 @@ jobs:
             done
           fi
 
-          if [ "\( download_ok" != "true" ] && [ -n " \){SOURCE_URL:-}" ]; then
+          if [ "$download_ok" != "true" ] && [ -n "${SOURCE_URL:-}" ]; then
             echo "Download via browser URL (authenticated)..."
             for i in 1 2 3 4 5; do
               HTTP=$(curl -sS -L -o input/source.zip -w "%{http_code}" \
@@ -133,7 +133,7 @@ jobs:
             done
           fi
 
-          if [ "\( download_ok" != "true" ] && [ -n " \){SOURCE_URL:-}" ]; then
+          if [ "$download_ok" != "true" ] && [ -n "${SOURCE_URL:-}" ]; then
             echo "Download public fallback..."
             curl --fail --location --retry 3 --retry-delay 2 \
               --connect-timeout 20 --max-time 600 \
@@ -155,7 +155,7 @@ jobs:
           fi
           unzip -q input/source.zip -d workspace
 
-          # Flatten single top-level folder (RAT/ from ratting.zip)
+          # Flatten single top-level folder (RAT/ from ratting.zip, or any other single root)
           COUNT=$(find workspace -mindepth 1 -maxdepth 1 | wc -l)
           if [ "$COUNT" -eq 1 ]; then
             ONLY=$(find workspace -mindepth 1 -maxdepth 1 -type d | head -1 || true)
@@ -166,7 +166,7 @@ jobs:
             fi
           fi
 
-          # Extra flatten if still nested
+          # Extra flatten if still nested (some zips pack RAT/ inside another folder)
           if [ ! -f workspace/settings.gradle ] && [ ! -f workspace/settings.gradle.kts ] && [ ! -f workspace/gradlew ]; then
             CAND=$(find workspace -maxdepth 3 -type f \( -name settings.gradle -o -name settings.gradle.kts -o -name gradlew \) -print -quit | xargs -r dirname || true)
             if [ -n "${CAND:-}" ] && [ "$CAND" != "workspace" ]; then
@@ -218,6 +218,7 @@ jobs:
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$sdkmanager" --licenses >/dev/null || true
+          # AGP 8.9 + compileSdk 35 needs platform 35 + build-tools 35
           "$sdkmanager" "platform-tools" "platforms;android-34" "platforms;android-35" "build-tools;34.0.0" "build-tools;35.0.0" || true
           yes | "$sdkmanager" --licenses >/dev/null || true
           echo "SDK ready:"
@@ -316,18 +317,21 @@ jobs:
           set -euo pipefail
           ROOT=""
 
+          # Priority 1: workspace root already has settings / gradlew (after flatten)
           if [ -f workspace/settings.gradle ] || [ -f workspace/settings.gradle.kts ]; then
             ROOT="workspace"
           elif [ -f workspace/gradlew ]; then
             ROOT="workspace"
           fi
 
+          # Priority 2: workspace/android (common Flutter-android or nested)
           if [ -z "$ROOT" ]; then
             if [ -f workspace/android/settings.gradle ] || [ -f workspace/android/settings.gradle.kts ] || [ -f workspace/android/gradlew ]; then
               ROOT="workspace/android"
             fi
           fi
 
+          # Priority 3: any settings.gradle(.kts) that has gradlew nearby
           if [ -z "$ROOT" ]; then
             while IFS= read -r s; do
               d="$(dirname "$s")"
@@ -337,14 +341,17 @@ jobs:
             done < <(find workspace -type f \( -name settings.gradle -o -name settings.gradle.kts \) | sort)
           fi
 
+          # Priority 4: settings alone
           if [ -z "$ROOT" ]; then
             ROOT="$(find workspace -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit | xargs -r dirname || true)"
           fi
 
+          # Priority 5: gradlew alone
           if [ -z "$ROOT" ]; then
             ROOT="$(find workspace -type f -name gradlew -print -quit | xargs -r dirname || true)"
           fi
 
+          # Priority 6: build.gradle that contains com.android.application
           if [ -z "$ROOT" ]; then
             while IFS= read -r bg; do
               if grep -qE 'com\.android\.(application|library)' "$bg" 2>/dev/null; then
@@ -376,6 +383,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Prefer version from wrapper.properties (ratting.zip uses 8.11.1)
           GRADLE_VER="8.11.1"
           if [ -f "gradle/wrapper/gradle-wrapper.properties" ]; then
             VER="$(grep -oE 'gradle-[0-9.]+' gradle/wrapper/gradle-wrapper.properties | head -1 | sed 's/gradle-//' || true)"
@@ -383,6 +391,18 @@ jobs:
           fi
           echo "Using Gradle version: $GRADLE_VER"
           mkdir -p gradle/wrapper
+
+          # CRITICAL: ratting.zip ships gradlew with Windows CRLF → /usr/bin/env: 'sh\r'
+          # Strip CR from all shell scripts in project root before chmod
+          if [ -f "./gradlew" ]; then
+            echo "Fixing CRLF on gradlew (Windows line endings)..."
+            sed -i 's/\r$//' ./gradlew
+            # also strip any other common scripts that may have CR
+            find . -maxdepth 2 -type f \( -name "gradlew" -o -name "*.sh" \) -exec sed -i 's/\r$//' {} +
+          fi
+          if [ -f "gradle/wrapper/gradle-wrapper.properties" ]; then
+            sed -i 's/\r$//' gradle/wrapper/gradle-wrapper.properties
+          fi
 
           if [ ! -f "gradle/wrapper/gradle-wrapper.jar" ] || [ ! -s "gradle/wrapper/gradle-wrapper.jar" ]; then
             echo "Downloading gradle-wrapper.jar..."
@@ -406,6 +426,7 @@ jobs:
           fi
 
           if [ -f "gradle/wrapper/gradle-wrapper.properties" ]; then
+            # Keep existing distributionUrl if present; only rewrite if missing or broken
             if ! grep -q 'distributionUrl=' gradle/wrapper/gradle-wrapper.properties; then
               cat > gradle/wrapper/gradle-wrapper.properties <<EOF
           distributionBase=GRADLE_USER_HOME
@@ -415,6 +436,8 @@ jobs:
           zipStorePath=wrapper/dists
           EOF
             fi
+            # strip CR again after any rewrite
+            sed -i 's/\r$//' gradle/wrapper/gradle-wrapper.properties
             cat gradle/wrapper/gradle-wrapper.properties
           else
             cat > gradle/wrapper/gradle-wrapper.properties <<EOF
@@ -427,6 +450,8 @@ jobs:
           fi
 
           [ -f "./gradlew" ] && chmod +x ./gradlew
+          # verify shebang is clean
+          head -1 ./gradlew | od -c | head -2 || true
           ls -la gradle/wrapper/ || true
           ls -la ./gradlew 2>/dev/null || true
 
@@ -442,6 +467,8 @@ jobs:
             echo "sdk.dir=${ANDROID_SDK_ROOT}" > local.properties
           fi
           cat local.properties || true
+
+          # Fix Windows-style local.properties that may have been left in the zip
           sed -i 's|sdk.dir=.*|sdk.dir='"${ANDROID_HOME:-$ANDROID_SDK_ROOT}"'|' local.properties 2>/dev/null || true
 
           APP_BG=""
@@ -449,6 +476,7 @@ jobs:
           if [ -f "app/build.gradle.kts" ]; then APP_BG="app/build.gradle.kts"; fi
 
           if [ -n "$APP_BG" ]; then
+            # Ensure release has signingConfig debug (ratting.zip already has it, but keep safe)
             if [ "${BUILD_TYPE}" = "release" ]; then
               if ! grep -qE 'signingConfig\s*=?\s*signingConfigs' "$APP_BG"; then
                 echo "Inject signingConfig.debug for release in $APP_BG"
@@ -474,15 +502,21 @@ jobs:
               fi
             fi
 
+            # google-services is "apply false" and no google-services.json exists.
+            # FirebaseGate initializes Firebase dynamically → leave apply false alone.
+            # If someone later enables the plugin without json, build will fail; we guard:
             if [ ! -f "app/google-services.json" ] && [ ! -f "google-services.json" ]; then
-              echo "No google-services.json — keep plugin apply false"
+              echo "No google-services.json found — keeping google-services plugin apply false / disabled"
+              # Make sure it stays apply false (already is in ratting.zip)
               if grep -q 'id("com.google.gms.google-services")' "$APP_BG" && ! grep -q 'apply false' "$APP_BG"; then
                 sed -i 's/id("com.google.gms.google-services").*/id("com.google.gms.google-services") version "4.4.0" apply false/' "$APP_BG" || true
               fi
             fi
           fi
 
+          # Soften R8 if fullMode causes issues on some runners (optional safety)
           if [ -f gradle.properties ]; then
+            # keep existing; just ensure memory is enough
             grep -q 'org.gradle.jvmargs' gradle.properties || echo 'org.gradle.jvmargs=-Xmx4g -Dfile.encoding=UTF-8' >> gradle.properties
           fi
 
@@ -492,7 +526,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # belt-and-suspenders: kill CRLF again right before invoke
           if [ -f "./gradlew" ]; then
+            sed -i 's/\r$//' ./gradlew
             chmod +x ./gradlew
             GRADLE="./gradlew"
           else
@@ -504,6 +540,7 @@ jobs:
             TASK="assembleRelease"
           fi
           echo "Running: $GRADLE --no-daemon $TASK"
+          head -1 ./gradlew 2>/dev/null | od -c | head -2 || true
           set +e
           $GRADLE --no-daemon --stacktrace "$TASK"
           CODE=$?
@@ -534,7 +571,7 @@ jobs:
             exit 1
           fi
           cp "$APK" output/app.apk
-          echo "APK: \( APK ( \)(du -h output/app.apk | cut -f1))"
+          echo "APK: $APK ($(du -h output/app.apk | cut -f1))"
           ls -la output/
 
       - name: Fail if unknown project
