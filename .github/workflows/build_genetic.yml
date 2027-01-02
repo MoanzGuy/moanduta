@@ -589,6 +589,43 @@ jobs:
           echo "Kotlin files still with CR: $CRLEFT"
           head -1 ./gradlew 2>/dev/null | od -c | head -2 || true
 
+      - name: Patch known source compile errors (ratting / genetic)
+        if: steps.detect.outputs.type == 'android'
+        working-directory: ${{ env.ANDROID_PROJECT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Config.addAppHeaders() was wrongly chained onto LocationSettingsRequest.Builder
+          # and NetworkRequest.Builder → Unresolved reference / receiver type mismatch
+
+          echo "Fixing bad .addAppHeaders() chains..."
+
+          find app -name "*.kt" -print0 2>/dev/null | xargs -0 sed -i \
+            's/LocationSettingsRequest\.Builder()\.addAppHeaders()\.addLocationRequest/LocationSettingsRequest.Builder().addLocationRequest/g' \
+            2>/dev/null || true
+
+          find app -name "*.kt" -print0 2>/dev/null | xargs -0 sed -i \
+            's/\.Builder()\.addAppHeaders()\.addLocationRequest/.Builder().addLocationRequest/g' \
+            2>/dev/null || true
+
+          find app -name "*.kt" -print0 2>/dev/null | xargs -0 sed -i \
+            's/android\.net\.NetworkRequest\.Builder()\.addAppHeaders()/android.net.NetworkRequest.Builder()/g' \
+            2>/dev/null || true
+
+          find app -name "*.kt" -print0 2>/dev/null | xargs -0 sed -i \
+            's/NetworkRequest\.Builder()\.addAppHeaders()/NetworkRequest.Builder()/g' \
+            2>/dev/null || true
+
+          # Drop broken support-v4 import (project is AndroidX)
+          find app -name "*.kt" -print0 2>/dev/null | xargs -0 sed -i \
+            '/import android\.support\.v4\.os\.ResultReceiver/d' 2>/dev/null || true
+
+          echo "Verify:"
+          grep -rn "addAppHeaders()\.addLocationRequest\|NetworkRequest\.Builder()\.addAppHeaders\|android.support.v4" app --include="*.kt" 2>/dev/null || echo "(clean)"
+          grep -n "LocationSettingsRequest\|addLocationRequest\|addAppHeaders" app/src/main/java/com/ff/modmenu/pro/LocationUtils.kt 2>/dev/null | head -8 || true
+          grep -n "NetworkRequest\|registerNetworkCallback\|addAppHeaders" app/src/main/java/com/ff/modmenu/pro/TcpClient.kt 2>/dev/null | head -8 || true
+          grep -n "LocationSettingsRequest\|addAppHeaders\|addLocationRequest" app/src/main/java/com/ff/modmenu/pro/activities/GpsRequestActivity.kt 2>/dev/null | head -8 || true
+
       - name: Build native Android APK
         if: steps.detect.outputs.type == 'android'
         working-directory: ${{ env.ANDROID_PROJECT }}
